@@ -6,9 +6,10 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import io.github.mangi.eta.BuildConfig
 import io.github.mangi.eta.R
-import io.github.mangi.eta.agent.runtime.AgentExecutionService
 import io.github.mangi.eta.agent.runtime.GuiControlStatus
 import io.github.mangi.eta.core.AndroidAgentLogger
 import io.github.mangi.eta.core.safeLogType
@@ -38,7 +39,6 @@ internal object EtaMcpServerHost {
     enum class StatusError { FOREGROUND_REJECTED, BIND_FAILED }
 
     internal const val ACTION_STOP = "io.github.mangi.eta.action.MCP_SERVER_STOP"
-    private const val LEASE_ID = "eta-mcp-server"
     private const val STATUS_CHANNEL = "eta_mcp_server"
     private const val GUI_NOTIFICATION_ID = 21_990
     private const val PORT_NOTIFICATION_ID = 21_991
@@ -74,7 +74,8 @@ internal object EtaMcpServerHost {
             return
         }
         if (current != null && current.lanEnabled == settings.lanEnabled && current.port == settings.port) {
-            mutableStatus.value = mutableStatus.value.copy(lanAddresses = if (settings.lanEnabled) lanAddresses() else emptyList())
+            mutableStatus.value = mutableStatus.value.copy(lanAddresses = if (settings.lanEnabled) lanAddresses(appContext) else emptyList())
+            McpServerForegroundService.refresh()
             return
         }
         stopLocked(appContext)
@@ -93,15 +94,6 @@ internal object EtaMcpServerHost {
     }
 
     private fun startLocked(context: Context, settings: McpServerHostSettings) {
-        val leaseHeld = AgentExecutionService.acquire(context, LEASE_ID) {
-            // 用户在执行通知上点了"停止"：同时关闭开关，避免下次回到前台又自动启动
-            McpServerHostSettingsRepository.update(context) { it.copy(enabled = false) }
-            synchronized(this) { stopLocked(context, releaseLease = false) }
-        }
-        if (!leaseHeld) {
-            mutableStatus.value = Status(error = StatusError.FOREGROUND_REJECTED)
-            return
-        }
         McpServerHostSettingsRepository.token(context)
         val session = McpExternalSession(
             context = context,
@@ -135,15 +127,10 @@ internal object EtaMcpServerHost {
         }
         if (server == null) {
             session.close()
-            AgentExecutionService.release(LEASE_ID)
             mutableStatus.value = Status(error = StatusError.BIND_FAILED)
             return
         }
         server.start()
-        if (server.port != settings.port) {
-            McpServerHostSettingsRepository.update(context) { it.copy(port = server.port) }
-            notifyPortChanged(context, settings.port, server.port)
-        }
         val idleChecker = Executors.newSingleThreadScheduledExecutor { runnable ->
             Thread(runnable, "eta-mcp-gui-idle").apply { isDaemon = true }
         }
@@ -155,13 +142,45 @@ internal object EtaMcpServerHost {
         mutableStatus.value = Status(
             running = true,
             port = server.port,
-            lanAddresses = if (settings.lanEnabled) lanAddresses() else emptyList(),
+            lanAddresses = if (settings.lanEnabled) lanAddresses(context) else emptyList(),
         )
+        if (settings.lanEnabled) {
+            val owner = running
+            // 开机后 Wi-Fi 常晚于服务就绪，热点开关也没有网络回调：随空闲检查轮询，地址变化时刷新状态与通知
+            idleChecker.scheduleWithFixedDelay(
+                { refreshLanAddresses(context, owner) },
+                IDLE_CHECK_SECONDS, IDLE_CHECK_SECONDS, TimeUnit.SECONDS,
+            )
+        }
+        if (!McpServerForegroundService.start(context)) {
+            stopLocked(context, refreshService = false)
+            mutableStatus.value = Status(error = StatusError.FOREGROUND_REJECTED)
+            return
+        }
+        McpServerForegroundService.refresh()
+        if (server.port != settings.port) {
+            McpServerHostSettingsRepository.update(context) { it.copy(port = server.port) }
+            notifyPortChanged(context, settings.port, server.port)
+        }
     }
 
-    private fun stopLocked(context: Context, releaseLease: Boolean = true) {
+    @Synchronized
+    internal fun onForegroundRejected(context: Context) {
+        stopLocked(context, refreshService = false)
+        mutableStatus.value = Status(error = StatusError.FOREGROUND_REJECTED)
+    }
+
+    @Synchronized
+    internal fun onForegroundDestroyed(context: Context) {
+        if (running != null) {
+            stopLocked(context, refreshService = false)
+        }
+    }
+
+    private fun stopLocked(context: Context, refreshService: Boolean = true) {
         val current = running ?: run {
             if (mutableStatus.value.running || mutableStatus.value.error != null) mutableStatus.value = Status()
+            if (refreshService) McpServerForegroundService.refresh()
             return
         }
         running = null
@@ -169,9 +188,18 @@ internal object EtaMcpServerHost {
         current.server.close()
         McpServerConfirmation.reset()
         current.session.close()
-        if (releaseLease) AgentExecutionService.release(LEASE_ID)
         context.getSystemService(NotificationManager::class.java).cancel(GUI_NOTIFICATION_ID)
         mutableStatus.value = Status()
+        if (refreshService) McpServerForegroundService.refresh()
+    }
+
+    @Synchronized
+    private fun refreshLanAddresses(context: Context, owner: Running?) {
+        if (running !== owner) return
+        val addresses = lanAddresses(context)
+        if (addresses == mutableStatus.value.lanAddresses) return
+        mutableStatus.value = mutableStatus.value.copy(lanAddresses = addresses)
+        McpServerForegroundService.refresh()
     }
 
     private fun record(call: McpServerCallRecord) {
@@ -223,10 +251,24 @@ internal object EtaMcpServerHost {
         )
     }
 
-    /** 当前可供局域网访问的 IPv4 地址（私有网段与 100.64/10）。 */
-    fun lanAddresses(): List<String> = runCatching {
+    /**
+     * 当前可供局域网访问的 IPv4 地址（私有网段与 100.64/10）。移动数据网卡的内网地址只通向运营商网络，不算局域网；
+     * 热点、USB 共享不在 ConnectivityManager 的网络列表里，按排除法保留。
+     */
+    fun lanAddresses(context: Context): List<String> = runCatching {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        // 逐个网络读取能力与链路即可，无需为一次性查询注册回调
+        @Suppress("DEPRECATION")
+        val cellular = connectivity.allNetworks.mapNotNullTo(mutableSetOf()) { network ->
+            val capabilities = connectivity.getNetworkCapabilities(network)
+            // VPN 的能力会带上底层网络的传输类型，经移动数据连接的 Tailscale 等组网仍属局域网
+            if (capabilities == null || !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            ) return@mapNotNullTo null
+            connectivity.getLinkProperties(network)?.interfaceName
+        }
         NetworkInterface.getNetworkInterfaces().toList()
-            .filter { it.isUp && !it.isLoopback }
+            .filter { it.isUp && !it.isLoopback && it.name !in cellular }
             .flatMap { it.inetAddresses.toList() }
             .filterIsInstance<Inet4Address>()
             .filter { McpServerAccess.isPrivateNetwork(it) }

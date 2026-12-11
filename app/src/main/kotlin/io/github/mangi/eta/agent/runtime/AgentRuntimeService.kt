@@ -172,6 +172,8 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
                 AppStrings.get(R.string.runtime_err_service_stopped, "Agent Runtime 服务已停止")
             )
         }
+        // 暂停只由本服务发起，而操作权协调器是进程级的：遗留的暂停会让 Eta MCP 服务的屏幕操作一直等待
+        guiControl.resumeForUser()
         displayedRun = null
         serviceScope.cancel()
         AgentExecutionService.updateRunStatus(this, null, activeRunCount = 0)
@@ -233,6 +235,18 @@ internal class AgentRuntimeService : Service(), LifecycleOwner, SavedStateRegist
                 AgentRuntimeWire.MSG_CANCEL -> {
                     val runId = msg.data?.let(AgentRuntimeWire::runIdFromBundle).orEmpty()
                     if (runId.isNotBlank()) cancelRun(runId)
+                }
+
+                AgentRuntimeWire.MSG_CANCEL_SUBAGENT -> {
+                    val data = msg.data ?: return
+                    val (runId, toolCallId, subagentId) = AgentRuntimeWire.cancelSubagentTargetFromBundle(data)
+                    if (toolCallId.isNotBlank() || subagentId.isNotBlank()) {
+                        io.github.mangi.eta.agent.subagent.SubagentSessionStore.cancelSubagentByUser(
+                            parentRunId = runId,
+                            toolCallId = toolCallId,
+                            subagentId = subagentId,
+                        )
+                    }
                 }
 
                 AgentRuntimeWire.MSG_STEER -> {
