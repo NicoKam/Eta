@@ -62,7 +62,6 @@ internal class AgentLoop(
     data class Result(
         val content: String,
         val reasoningContent: String,
-        val sensitiveToolCallIds: Set<String>,
         val stopReason: String = SubagentActivitySnapshot.STOP_COMPLETED,
         val sources: List<CitationSource> = emptyList(),
     )
@@ -75,11 +74,11 @@ internal class AgentLoop(
     private var availableToolNames = emptySet<String>()
     private val accumulatedReasoning = StringBuilder()
     private val thinkingBlockStartMs = mutableMapOf<Pair<Int, Int>, Long>()
-    private val sensitiveToolCallIds = linkedSetOf<String>()
     private val toolBatchLock = Any()
     private var pendingToolImageMessage: AgentMessage.User? = null
     private var pendingToolResultImages = emptyMap<String, List<AgentModelClient.ModelImage>>()
     private val turnMetrics = TurnMetricsAccumulator()
+    private var hasAssistantTextInSegment = false
     private val fetchedWebSources = mutableListOf<CitationSource>()
     private val searchedWebSources = mutableListOf<CitationSource>()
     private val retainedTurnSources = mutableListOf<CitationSource>()
@@ -88,7 +87,7 @@ internal class AgentLoop(
     private var lastBalancedMessageEnd: Int = messages.size
     private val context = AgentContextSession(
         config, messages, systemCount, operationId, provider, runController,
-        { sensitiveToolCallIds }, onEvent, onContextSnapshot, { transcript.size },
+        onEvent, onContextSnapshot, { transcript.size },
         roleplay = roleplayContext != null,
         mainToolsProvider = { precedingTools ?: tools },
         mainSessionId = sessionId,
@@ -109,7 +108,7 @@ internal class AgentLoop(
         if (safeEnd <= systemCount) return emptyList()
         val slice = messages.subList(systemCount, safeEnd)
             .filterNot { it is AgentMessage.User && it.isTransientObservation }
-        AgentConversationCodec.transcript(slice, 0, sensitiveToolCallIds)
+        AgentConversationCodec.transcript(slice, 0)
     }
 
     private fun appendMessage(message: AgentMessage) {
@@ -140,18 +139,16 @@ internal class AgentLoop(
 
     private fun publishTranscript() {
         if (publishedTranscriptSize == transcript.size) return
-        onTranscript(AgentConversationCodec.transcript(transcript, 0, sensitiveToolCallIds))
+        onTranscript(AgentConversationCodec.transcript(transcript, 0))
         publishedTranscriptSize = transcript.size
     }
 
     fun compactOnly(): Result {
         context.compact(force = true)
-        return Result("", "", emptySet())
+        return Result("", "")
     }
 
     fun reasoningSnapshot(): String = accumulatedReasoning.toString().trim()
-
-    fun sensitiveToolCallIdsSnapshot(): Set<String> = sensitiveToolCallIds.toSet()
 
     fun run(): Result {
         var round = 1
@@ -195,6 +192,22 @@ internal class AgentLoop(
                     provider = provider,
                     controller = runController,
                     onEvent = { event ->
+                        if (event is AgentEvent.ModelRetryScheduled) {
+                            val failedUsage = roundUsage
+                            if (failedUsage != null && !failedUsage.isEmpty) {
+                                val failedLlmMs = (monotonicNowMs() - stepStartedAtMs).coerceAtLeast(0L)
+                                val accumulated = turnMetrics.recordFailedAttempt(
+                                    stepLlmMs = failedLlmMs,
+                                    stepUsage = failedUsage,
+                                    stepPromptTokens = roundInputTokens,
+                                )
+                                if (!accumulated.isEmpty) {
+                                    onEvent(AgentEvent.UsageReceived(round = event.round, usage = accumulated))
+                                }
+                                roundUsage = null
+                                roundInputTokens = null
+                            }
+                        }
                         if (event is AgentEvent.RoundStarted) {
                             roundInputTokens = null
                             roundUsage = null
@@ -313,6 +326,9 @@ internal class AgentLoop(
                 lastBalancedMessageEnd = messages.size
             }
             appendMessage(assistantMessage.copy(messageId = "assistant-$operationId-$round"))
+            if (assistantMessage.textContent.isNotBlank() || lastTextBlockChars > 0) {
+                hasAssistantTextInSegment = true
+            }
             onEvent(
                 AgentEvent.AssistantReceived(
                     round = round,
@@ -352,7 +368,6 @@ internal class AgentLoop(
                     return Result(
                         content = fallbackText,
                         reasoningContent = reasoningSnapshot(),
-                        sensitiveToolCallIds = sensitiveToolCallIds.toSet(),
                         stopReason = forcedWrapUpReason,
                         sources = mergedSources,
                     )
@@ -465,7 +480,6 @@ internal class AgentLoop(
             return Result(
                 content = content,
                 reasoningContent = reasoningSnapshot(),
-                sensitiveToolCallIds = sensitiveToolCallIds.toSet(),
                 stopReason = forcedWrapUpReason ?: SubagentActivitySnapshot.STOP_COMPLETED,
                 sources = allSources,
             )
@@ -530,7 +544,11 @@ internal class AgentLoop(
         val supplement = runController.pollSteeringMessage() ?: return false
         appendMessageBeforePendingObservation(steeringMessage(supplement))
         context.userAppended()
-        turnMetrics.reset()
+        // 仅当上一段已经产出可见正文气泡时重置分段计时；纯工具段被插话纠偏时继续累加，避免丢账。
+        if (hasAssistantTextInSegment) {
+            turnMetrics.reset()
+            hasAssistantTextInSegment = false
+        }
         fetchedWebSources.clear()
         searchedWebSources.clear()
         return true
@@ -540,7 +558,10 @@ internal class AgentLoop(
         val supplement = runController.pollSteeringOrSeal() ?: return false
         appendMessageBeforePendingObservation(steeringMessage(supplement))
         context.userAppended()
-        turnMetrics.reset()
+        if (hasAssistantTextInSegment) {
+            turnMetrics.reset()
+            hasAssistantTextInSegment = false
+        }
         fetchedWebSources.clear()
         searchedWebSources.clear()
         return true
@@ -692,12 +713,13 @@ internal class AgentLoop(
                         }
                         val elapsedMs = (monotonicNowMs() - toolStartMs).coerceAtLeast(0L)
                         synchronized(toolBatchLock) {
-                            if (result.sensitive || AgentSensitiveToolPolicy.isSensitive(toolCall.name)) {
-                                sensitiveToolCallIds += toolCall.id
-                            }
                             if (!runController.isCancelled) {
                                 turnMetrics.recordToolMs(elapsedMs)
                                 emitToolFinished(round, toolCall, result)
+                                val updatedUsage = turnMetrics.snapshot()
+                                if (!updatedUsage.isEmpty) {
+                                    onEvent(AgentEvent.UsageReceived(round = round, usage = updatedUsage))
+                                }
                             }
                         }
                         ToolOutcome(toolCall, result)
@@ -747,11 +769,12 @@ internal class AgentLoop(
             )
         }
         turnMetrics.recordToolMs((monotonicNowMs() - toolStartMs).coerceAtLeast(0L))
-        if (result.sensitive || AgentSensitiveToolPolicy.isSensitive(roundCall.name)) {
-            sensitiveToolCallIds += roundCall.id
-        }
 
         emitToolFinished(round, roundCall, result)
+        val updatedUsage = turnMetrics.snapshot()
+        if (!updatedUsage.isEmpty) {
+            onEvent(AgentEvent.UsageReceived(round = round, usage = updatedUsage))
+        }
         return ToolOutcome(roundCall, result)
     }
 
@@ -776,9 +799,7 @@ internal class AgentLoop(
                 .put("code", code)
                 .put("message", message)
                 .toString(),
-            sensitive = AgentSensitiveToolPolicy.isSensitive(toolCall.name),
         )
-        if (result.sensitive) sensitiveToolCallIds += toolCall.id
         emitToolFinished(round, toolCall, result)
         return ToolOutcome(toolCall, result)
     }
@@ -793,7 +814,7 @@ internal class AgentLoop(
                 round = round,
                 toolCallId = toolCall.id,
                 name = toolCall.name,
-                resultSummary = traceFormatter.summarizeResult(toolCall.name, result),
+                resultSummary = traceFormatter.summarizeResult(toolCall, result),
                 imageCount = result.images.size,
                 imageBytes = result.images.sumOf { it.bytes },
                 success = traceFormatter.isSuccessResult(result),
@@ -960,23 +981,39 @@ internal class AgentLoop(
             stepUsage?.reasoningTokens?.let { reasoningTokens = (reasoningTokens ?: 0) + it }
             stepUsage?.cachedTokens?.let { cachedTokens = (cachedTokens ?: 0) + it }
             stepUsage?.cacheWriteTokens?.let { cacheWriteTokens = (cacheWriteTokens ?: 0) + it }
-            return AgentTokenUsage(
-                contextTokens = contextTokens,
-                inputTokens = inputTokens,
-                outputTokens = outputTokens,
-                reasoningTokens = reasoningTokens,
-                cachedTokens = cachedTokens,
-                cacheWriteTokens = cacheWriteTokens,
-                requestKind = AgentTokenUsage.REQUEST_KIND_CHAT,
-                stepCount = stepCount.takeIf { it > 0 },
-                llmMs = llmMs.takeIf { stepCount > 0 },
-                toolMs = toolMs.takeIf { it > 0L },
-                ttftMs = ttftMs.takeIf { ttftSteps > 0 },
-                ttftSteps = ttftSteps.takeIf { it > 0 },
-                decodeMs = decodeMs.takeIf { decodeTokens > 0 && it > 0L },
-                decodeTokens = decodeTokens.takeIf { decodeMs > 0L && it > 0 },
-            )
+            return snapshot()
         }
+
+        fun recordFailedAttempt(
+            stepLlmMs: Long,
+            stepUsage: AgentTokenUsage?,
+            stepPromptTokens: Int? = null,
+        ): AgentTokenUsage {
+            llmMs += stepLlmMs.coerceAtLeast(0L)
+            (stepPromptTokens ?: stepUsage?.inputTokens)?.let { inputTokens = (inputTokens ?: 0) + it }
+            stepUsage?.outputTokens?.let { outputTokens = (outputTokens ?: 0) + it }
+            stepUsage?.reasoningTokens?.let { reasoningTokens = (reasoningTokens ?: 0) + it }
+            stepUsage?.cachedTokens?.let { cachedTokens = (cachedTokens ?: 0) + it }
+            stepUsage?.cacheWriteTokens?.let { cacheWriteTokens = (cacheWriteTokens ?: 0) + it }
+            return snapshot()
+        }
+
+        fun snapshot(): AgentTokenUsage = AgentTokenUsage(
+            contextTokens = contextTokens,
+            inputTokens = inputTokens,
+            outputTokens = outputTokens,
+            reasoningTokens = reasoningTokens,
+            cachedTokens = cachedTokens,
+            cacheWriteTokens = cacheWriteTokens,
+            requestKind = AgentTokenUsage.REQUEST_KIND_CHAT,
+            stepCount = stepCount.takeIf { it > 0 },
+            llmMs = llmMs.takeIf { stepCount > 0 || it > 0L },
+            toolMs = toolMs.takeIf { it > 0L },
+            ttftMs = ttftMs.takeIf { ttftSteps > 0 },
+            ttftSteps = ttftSteps.takeIf { it > 0 },
+            decodeMs = decodeMs.takeIf { decodeTokens > 0 && it > 0L },
+            decodeTokens = decodeTokens.takeIf { decodeMs > 0L && it > 0 },
+        )
 
         fun recordToolMs(elapsedMs: Long) {
             toolMs += elapsedMs.coerceAtLeast(0L)
