@@ -141,7 +141,7 @@ jobs:
         env:
           PACKAGE_SUFFIX: ${{ vars.FORK_PACKAGE_SUFFIX }}
         run: |
-          upstream_name=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts | head -1)
+          upstream_name=$(sed -n 's/^versionName=//p' version.properties | head -1)
           date=$(date +%Y%m%d)
           # 同日跨上游版本共用序号，避免 versionCode 回退；已存在的 tag 不再覆盖。
           git fetch --tags origin
@@ -165,8 +165,8 @@ jobs:
           fork_name="${upstream_name}-fork.${date}"
           if [ "$revision" -gt 0 ]; then fork_name="${fork_name}.${revision}"; fi
           fork_code=$((10#${date} * 100 + 50 + revision))
-          sed -i -E "s/^([[:space:]]*)versionCode = [0-9]+/\1versionCode = ${fork_code}/" app/build.gradle.kts
-          sed -i -E "s/^([[:space:]]*)versionName = \"[^\"]+\"/\1versionName = \"${fork_name}\"/" app/build.gradle.kts
+          sed -i -E "s/^versionCode=.*/versionCode=${fork_code}/" version.properties
+          sed -i -E "s/^versionName=.*/versionName=${fork_name}/" version.properties
 
           if [ -n "$PACKAGE_SUFFIX" ]; then
             # 与官方包并存时，包名与全局唯一标识必须同步改写，否则会装不上或运行请求打到官方运行时
@@ -187,7 +187,7 @@ jobs:
               "app/src/main/res/values-b+zh+Hant/strings.xml"
           fi
 
-          grep -n 'versionName = \|versionCode =' app/build.gradle.kts | head -3
+          grep -n -E '^(versionCode|versionName)=' version.properties | head -3
           echo "name=${fork_name}" >> "$GITHUB_OUTPUT"
           echo "tag=v${fork_name}" >> "$GITHUB_OUTPUT"
 
